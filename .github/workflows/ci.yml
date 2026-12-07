@@ -111,3 +111,5 @@ jobs:
           fi
           gh release edit "$RELEASE_TAG" --notes-file ../release-notes.md
           gh release upload "$RELEASE_TAG" ./*.zip SHA256SUMS --clobber
+
+# trigger fork CI
