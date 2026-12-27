@@ -29,9 +29,11 @@ int main() {
     IOMemoryMap map;
     Display13FBSleepWellsIO io{&map};
 
-    // Allowed DC_STATE_EN and captured Pre/Post registers write through.
+    // Allowed DC_STATE_EN, AUD_PIN_BUF_CTL, and captured Pre/Post registers write through.
     io.write(RegDCStateEn, 0x12345678U);
     assert(map.reg(RegDCStateEn) == 0x12345678U);
+    io.write(RegAudPinBufCtl, 0xB0177117U);
+    assert(map.reg(RegAudPinBufCtl) == 0xB0177117U);
     for (unsigned i = 0; i < PreCount; ++i) {
         io.write(PreFields[i].reg, 0xA5A50000U | i);
         assert(map.reg(PreFields[i].reg) == (0xA5A50000U | i));

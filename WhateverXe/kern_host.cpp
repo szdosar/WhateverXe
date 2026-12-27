@@ -162,7 +162,9 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   return;
  }
  if(accelFamily.loadIndex==index) {
-  if(!systemWakeRecovery || accelSeen)return;
+  xe.processAccelFamily(patcher,index,address,size);
+  if(!systemWakeRecovery) { accelSeen=true; return; }
+  if(accelSeen)return;
   // Only the first loop of system_will_sleep(false) opens mode changes.
   // Leave its subsequent orphan cleanup and the hardware sleep phase native.
   const auto sym=[&](const char *name) {
@@ -243,7 +245,7 @@ void XeHost::processKext(KernelPatcher &patcher,size_t index,mach_vm_address_t a
   if(xe.isIntelFramebuffer(index) && xe.requiresIntelProvider() && !providerSeen)
    processLoadedDependency(patcher,kextAppleIntelTGLCompat);
   if(!graphicsSeen && (systemWakeRecovery || resetFramebuffer!=FB_NONE))processLoadedDependency(patcher,graphics);
-  if(systemWakeRecovery && !accelSeen)processLoadedDependency(patcher,accelFamily);
+  if(!accelSeen)processLoadedDependency(patcher,accelFamily);
   if(backlightEnabled && !backlightSeen)processLoadedDependency(patcher,backlight);
   IORegistryEntry::getRegistryRoot()->setProperty("WEXHostDependenciesSeen",dependenciesSeen(index));
   // Always install the donor's probe/start guards in this callback. Returning

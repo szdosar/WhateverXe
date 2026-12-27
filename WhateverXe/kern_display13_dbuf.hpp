@@ -33,7 +33,7 @@ struct PipeAllocation {
 };
 struct State {
     Display13Transcoder::Bindings transcoders;
-    bool begun {},faulted {},joined {};
+    bool begun {},faulted {},joined {},pairBanks {};
     uint32_t initial[4] {},raw[4] {},initialRequests {},requested {},powered {},owned {},consumers {},mbus {};
     PipeAllocation pipe[3];
     struct Released {bool valid {};Range primary,cursor;} released[3];
@@ -269,6 +269,14 @@ template<class IO> Status power(IO &io,State &s,uint32_t wanted,uint32_t consume
     // Predecessor requests are retained until explicit resource ownership
     // transfer. A power enable does not itself authorize their teardown.
     wanted|=s.initialRequests;
+    // In unjoined 2x2 MBUS hashing mode (MBUS_CTL bit 30 == 0), Bank 0 hashes
+    // across S0+S1 (0x3) and Bank 1 hashes across S2+S3 (0xC). Powering only
+    // one slice of an active bank after DC9 releaseInitial causes garbled scanout.
+    // Sleep stop() passes wanted == 0, so all 4 slices still power off for DC9.
+    if (s.pairBanks && !s.joined && !(s.mbus & (1U << 30))) {
+        if (wanted & 3U) wanted |= 3U;
+        if (wanted & 12U) wanted |= 12U;
+    }
     // Preflight all requests before changing any of them. An unexpected owner
     // change in a later slice must not first power off an earlier slice.
     uint32_t before[4] {};

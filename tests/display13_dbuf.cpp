@@ -507,5 +507,24 @@ int main() {
      io.r[0x70180]=0x84001000U;
      assert(retire(io,s,upgraded,0,10,11,0)==Status::Complete);
      assert(s.powered==3 && (io.r[regs[1]]&(Request|On))==(Request|On));}
+    // Under -wex-d13-sleep-wells (pairBanks = true) with unjoined 2x2 MBUS hashing
+    // (MBUS_CTL = 0x1C000700, bit 30 == 0), powering S2 after DC9 releaseInitial
+    // also powers S3 (0xC), retiring keeps S3 powered, stopping Pipe B powers off
+    // S2+S3, and sleep stop() still powers off all 4 slices for DC9.
+    {IO io;for(unsigned i=0;i<4;++i)io.r[regs[i]]=Request|On|0x0040C000U;
+     State s;s.pairBanks=true;assert(begin(io,s,7)==Status::Complete && s.initialRequests==15);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.initialRequests && !s.requested && !s.powered && !s.owned);
+     assert(resumeEngine(io,s)==Status::Complete && s.requested==3 && s.powered==3 && s.owned==3);
+     assert(!(io.r[regs[2]]&(Request|On)) && !(io.r[regs[3]]&(Request|On)));
+     assert(bindOffPipe(io,s,1)==Status::Complete);
+     assert(preparePrimary(io,s,2088,3071,1)==Status::Complete && s.requested==15 && s.powered==15 && s.owned==15);
+     io.r[0x7127C]=0x03FF0028U;assert(finishPrimary(io,s,1)==Status::Complete);
+     io.r[0x71008]=Request|On;io.r[0x71180]=Request;
+     assert(retire(io,s,0x03FF0028U,0,10,11,1)==Status::Complete && s.requested==15 && s.powered==15);
+     io.r[0x71008]=0;io.r[0x71180]=0;
+     assert(stopPipe(io,s,1)==Status::Complete && s.requested==3 && s.powered==3 && s.owned==3);
+     io.r[0x70008]=0;io.r[0x70180]=0;io.r[0x70080]=0;
+     assert(stop(io,s,true)==Status::Complete && !s.requested && !s.powered && !s.owned);}
     puts("AlderLakeN DBUF fixtures passed: absolute ownership / MBUS-relative native and MMIO, independent Linux examples, A register invariance, 12-bit ranges, boot topology, tracker preservation, primary/cursor allocation, slice lifetime, native update transaction, retirement conditions, slice release and failures");
 }

@@ -21,12 +21,13 @@ static constexpr uint32_t RegPwrWellCtl1 = 0x45400;
 static constexpr uint32_t RegPwrWellCtl2 = 0x45404;
 static constexpr uint32_t RegPwrWellAux2 = 0x45444;
 static constexpr uint32_t RegPwrWellDdi2 = 0x45454;
+static constexpr uint32_t RegAudPinBufCtl = 0x48414;
 static constexpr uint32_t DbufRegs[4] = {0x45008, 0x44FE8, 0x44300, 0x44304};
 static constexpr unsigned PG0TimeoutUs = 5000;
 
 // AON / PG0-domain fields restored after clearing DC9 + PG0 fuse ready, before PW1.
 // Order follows Linux i915 icl_display_core_init / intel_combo_phy_init:
-// NDE_RSTWRN_OPT -> RAWCLK_FREQ -> PHY_MISC_A -> PORT_COMP_DW* -> PORT_CL_DW5.
+// NDE_RSTWRN_OPT -> RAWCLK_FREQ -> PHY_MISC_A/B -> PORT_COMP_DW* -> PORT_CL_DW5.
 static constexpr Field PreFields[] = {
     {0x46408, 1U << 4},       // NDE_RSTWRN_OPT: RST_PCH_HANDSHAKE_ENABLE
     {0xC6204, 0xFFFFFFFFU},   // RAWCLK_FREQ
@@ -37,6 +38,13 @@ static constexpr Field PreFields[] = {
     {0x162120, 1U << 24},     // PORT_COMP_DW8_A: IREFGEN
     {0x162100, 1U << 31},     // PORT_COMP_DW0_A: COMP_INIT
     {0x162014, 1U << 4},      // PORT_CL_DW5_A: SUS_CLOCK_CONFIG
+    {0x64C04, 1U << 23},      // PHY_MISC_B: ICL_PHY_MISC_DE_IO_COMP_PWR_DOWN
+    {0x6C104, 0x00FF00FFU},   // PORT_COMP_DW1_B
+    {0x6C124, 0xFFFFFFFFU},   // PORT_COMP_DW9_B
+    {0x6C128, 0xFFFFFFFFU},   // PORT_COMP_DW10_B
+    {0x6C120, 1U << 24},      // PORT_COMP_DW8_B: IREFGEN
+    {0x6C100, 1U << 31},      // PORT_COMP_DW0_B: COMP_INIT
+    {0x6C014, 1U << 4},       // PORT_CL_DW5_B: SUS_CLOCK_CONFIG
 };
 static constexpr unsigned PreCount = sizeof(PreFields) / sizeof(PreFields[0]);
 
@@ -49,10 +57,10 @@ static constexpr Field PostFields[] = {
 };
 static constexpr unsigned PostCount = sizeof(PostFields) / sizeof(PostFields[0]);
 
-// Strict MMIO write allowlist for the sleep-well adapter: only DC_STATE_EN
-// and the captured AON/Combo PHY A/PW1 recovery registers may be written.
+// Strict MMIO write allowlist for the sleep-well adapter: only DC_STATE_EN,
+// AUD_PIN_BUF_CTL, and the captured AON/Combo PHY A+B/PW1 recovery registers may be written.
 inline bool writableRegister(uint32_t reg) {
-    if (reg == RegDCStateEn) return true;
+    if (reg == RegDCStateEn || reg == RegAudPinBufCtl) return true;
     for (unsigned i = 0; i < PreCount; ++i)
         if (PreFields[i].reg == reg) return true;
     for (unsigned i = 0; i < PostCount; ++i)
@@ -79,6 +87,10 @@ struct State {
     uint32_t lastWakeDcStateBefore {};
     uint32_t lastWakeCtl2Before {};
     uint32_t lastWakeFusesAfter {};
+    uint32_t audPinBufSaved {};
+    uint32_t audPinBufRestoredCount {};
+    uint32_t lastAudPinBufBefore {};
+    uint32_t lastAudPinBufAfter {};
 };
 
 template <class IO>
@@ -100,6 +112,9 @@ bool capture(IO &io, State &s) {
     }
     for (unsigned i = 0; i < PreCount; ++i) s.preSaved[i] = pre[i];
     for (unsigned i = 0; i < PostCount; ++i) s.postSaved[i] = post[i];
+    const uint32_t aud = io.read(RegAudPinBufCtl);
+    if (aud != UINT32_MAX && (aud & 0x7FFFFFFFU) != 0)
+        s.audPinBufSaved = aud;
     s.saved = true;
     return true;
 }
@@ -180,6 +195,17 @@ void postRestore(IO &io, State &s) {
         }
     }
     s.lastPostRestoredMask = restoredMask;
+    if (s.audPinBufSaved != 0) {
+        const uint32_t cur = io.read(RegAudPinBufCtl);
+        s.lastAudPinBufBefore = cur;
+        s.lastAudPinBufAfter = cur;
+        if (cur != UINT32_MAX && (cur & 0x7FFFFFFFU) == 0) {
+            const uint32_t next = s.audPinBufSaved | (cur & 0x80000000U);
+            io.write(RegAudPinBufCtl, next);
+            s.lastAudPinBufAfter = io.read(RegAudPinBufCtl);
+            ++s.audPinBufRestoredCount;
+        }
+    }
 }
 
 }  // namespace Display13SleepWells

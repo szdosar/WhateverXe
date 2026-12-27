@@ -120,6 +120,8 @@ void endTGLBootMode(void *path) {
 #include "kern_tgl_submit_history.hpp"
 #include "kern_tgl_hang_select.hpp"
 #include "kern_tgl_recovery.hpp"
+#include "kern_tgl_timeout_watch.hpp"
+#include "kern_tgl_timeout_fallback.hpp"
 #include "kern_tgl_push_wait.hpp"
 #include <kern/sched_prim.h>
 #include "kern_tgl_reset_poll.hpp"
@@ -399,6 +401,78 @@ void XE::wrapTGLRecovery(void *channel) {
 		__atomic_store_n(&q[15],1,__ATOMIC_RELEASE);
 	}
 	__atomic_fetch_add(&tglRecoveryReturns,1,__ATOMIC_RELEASE);
+}
+
+namespace {
+mach_vm_address_t orgTGLEventTimeout {}, tglBaseEventTimeout {};
+TGLTimeoutWatch::State tglTimeoutState {};
+TGLTimeoutFallback::State tglTimeoutFallbackState {};
+thread_call_t tglTimeoutPublishCall {};
+bool tglTimeoutArmed = false;
+// eventTimeout's first 17 bytes are one instruction boundary past Lilu's
+// 14-byte long jump. A shorter match would let the trampoline split
+// `sub $0x18, %rsp`.
+static const uint8_t tglEventTimeoutPrologue[17] {
+	0x55, 0x48, 0x89, 0xE5,
+	0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
+	0x53, 0x48, 0x83, 0xEC, 0x18
+};
+static void tglArmTimeoutWatch() {
+	__atomic_store_n(&tglTimeoutArmed, true, __ATOMIC_RELEASE);
+}
+static void tglTimeoutPublish(thread_call_param_t, thread_call_param_t) {
+	auto root = IORegistryEntry::getRegistryRoot();
+	if (!root) return;
+	uint64_t out[2 + TGLTimeoutWatch::Slots * 2] {};
+	TGLTimeoutWatch::publish(tglTimeoutState, out);
+	root->setProperty("TGLTimeoutWatchStatus", out, sizeof(out));
+	uint64_t fallback[TGLTimeoutFallback::PublishedWords] {};
+	TGLTimeoutFallback::publish(tglTimeoutFallbackState, fallback);
+	root->setProperty("TGLTimeoutFallbackStatus", fallback, sizeof(fallback));
+}
+static void *wrapTGLEventTimeout(void *machine, int32_t index) {
+	auto org = reinterpret_cast<void *(*)(void *, int32_t)>(orgTGLEventTimeout);
+	if (!org) return nullptr;
+	if (!__atomic_load_n(&tglTimeoutArmed, __ATOMIC_ACQUIRE))
+		return org(machine, index);
+	uint64_t ticks {}; clock_get_uptime(&ticks);
+	uint64_t ns {}; absolutetime_to_nanoseconds(ticks, &ns);
+	void *result = org(machine, index);
+	if (TGLTimeoutFallback::observe(tglTimeoutFallbackState, index, ns, result != nullptr)) {
+		const auto base = __atomic_load_n(&tglBaseEventTimeout, __ATOMIC_ACQUIRE);
+		if (base) {
+			void *channel = reinterpret_cast<void *(*)(void *, int32_t)>(base)(machine, index);
+			if (channel) {
+				result = channel;
+				TGLTimeoutFallback::recordChannel(tglTimeoutFallbackState);
+			}
+		}
+	}
+	TGLTimeoutWatch::note(tglTimeoutState, ns, index, result != nullptr);
+	if (tglTimeoutPublishCall) thread_call_enter(tglTimeoutPublishCall);
+	return result;
+}
+__attribute__((noinline)) static void tglInstallTimeoutFallback(KernelPatcher &patcher, size_t index,
+		mach_vm_address_t address, size_t size) {
+	const bool enabled = !checkKernelArgument("-wex-tgl-no-timeout-fallback");
+	const char *timeout = "__ZN19IGAccelEventMachine12eventTimeoutEi";
+	auto ev = patcher.solveSymbol<mach_vm_address_t>(index, timeout, address, size);
+	patcher.clearError();
+	const bool timeoutBytes = ev == address + 0x15f22 &&
+		size > 0x15f22 + sizeof(tglEventTimeoutPrologue) &&
+		!memcmp(reinterpret_cast<void *>(ev), tglEventTimeoutPrologue, sizeof(tglEventTimeoutPrologue));
+	bool timeoutWatch = false;
+	if (enabled && timeoutBytes) {
+		KernelPatcher::RouteRequest timeoutHook[] {
+			{timeout, reinterpret_cast<mach_vm_address_t>(wrapTGLEventTimeout), orgTGLEventTimeout}
+		};
+		timeoutWatch = patcher.routeMultipleLong(index, timeoutHook, 1, address, size);
+		patcher.clearError();
+		if (timeoutWatch && !tglTimeoutPublishCall)
+			tglTimeoutPublishCall = thread_call_allocate(tglTimeoutPublish, nullptr);
+	}
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutWatchReady", timeoutWatch);
+}
 }
 
 // Native reset has already asserted its domain and saved the context here.
@@ -4699,6 +4773,16 @@ void XE::processKernel(KernelPatcher &patcher, DeviceInfo *info) {
 	}
 }
 
+bool XE::processAccelFamily(KernelPatcher &patcher, size_t index, mach_vm_address_t address, size_t size) {
+	const char *symbol = "__ZN24IOAccelEventMachineFast212eventTimeoutEi";
+	const auto fn = patcher.solveSymbol<mach_vm_address_t>(index, symbol, address, size);
+	patcher.clearError();
+	const bool ready = fn >= address && fn < address + size;
+	if (ready) __atomic_store_n(&tglBaseEventTimeout, fn, __ATOMIC_RELEASE);
+	IORegistryEntry::getRegistryRoot()->setProperty("TGLTimeoutFallbackReady", ready);
+	return ready;
+}
+
 bool XE::isGraphicsStack(size_t index) const {
     return index!=KernelPatcher::KextInfo::Unloaded &&
         (index==kextAppleIntelTGLCompat.loadIndex || index==kextIntelTGL.loadIndex || index==kextIntelTGLFb.loadIndex);
@@ -5155,8 +5239,9 @@ static bool display13TCHealthyAUX(IOMemoryMap *map,unsigned tc) {
     Display13FBTCAuxIO io{map,tc};bool healthy=false;
     return Display13TC::Aux::health(io,tc,healthy).status==Display13TC::Status::Complete && healthy;
 }
-// Sleep-well adapter may write only DC_STATE_EN and the captured AON/Combo PHY A/PW1
-// recovery fields. Do not broaden Display13FBPowerIO's three power-well writes.
+// Sleep-well adapter may write only DC_STATE_EN, AUD_PIN_BUF_CTL, and the
+// captured AON/Combo PHY A+B/PW1 recovery fields. Do not broaden Display13FBPowerIO's
+// three power-well writes.
 struct Display13FBSleepWellsIO {
  IOMemoryMap *map;
  uint32_t read(uint32_t r) const {
@@ -6931,6 +7016,7 @@ bool XE::wrapAlderLakeNGetOSInformation(IOService *controller) {
  display13FBPower.panel={};display13FBPower.panelFaulted=false;resetPanelDepth();
  display13FBPower.sleepWells=checkKernelArgument("-wex-d13-sleep-wells");
  display13FBPower.sleepWellsState={};
+ display13FBPower.dbuf.pairBanks=display13FBPower.sleepWells;
  if(display13FBPower.sleepWells)
   IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SleepWellsReady",true);
 	controller->setProperty("N97FBConnectorPolicy",copy+0x20,24*Display13FBTopology::Ports);
@@ -10587,8 +10673,25 @@ bool XE::enableDisplay13EngineLocked(void *power) {
 	if(callbackXE->display13FBEngineEnableHookReady && c.bridge.begun && !c.bridge.state.faulted &&
 		!c.bridge.state.suspended && acquired.status==Display13Power::Status::Complete && clockReady && !c.clockFaulted && clock.status==Display13Clock::Status::Complete &&
 		Display13Power::objectAssociations(power,0x80,c.controller,0x1C20)) {
-		if(c.sleepWells) {Display13FBSleepWellsIO swIO {c.map};Display13SleepWells::postRestore(swIO,c.sleepWellsState);}
+		if(c.sleepWells) {
+			Display13FBSleepWellsIO swIO {c.map};
+			Display13SleepWells::postRestore(swIO,c.sleepWellsState);
+			uint32_t swStatus[10] {
+				c.sleepWellsState.saved,
+				static_cast<uint32_t>(c.sleepWellsState.preWakeCount),
+				static_cast<uint32_t>(c.sleepWellsState.dc9ClearedCount),
+				c.sleepWellsState.lastPreRestoredMask,
+				c.sleepWellsState.lastPostRestoredMask,
+				c.sleepWellsState.audPinBufSaved,
+				c.sleepWellsState.audPinBufRestoredCount,
+				c.sleepWellsState.lastAudPinBufBefore,
+				c.sleepWellsState.lastAudPinBufAfter,
+				c.sleepWellsState.lastWakeDcStateBefore
+			};
+			IORegistryEntry::getRegistryRoot()->setProperty("WEXDisplay13SleepWellsStatus",swStatus,sizeof(swStatus));
+		}
 		Display13FBDBUFIO io {c.map};
+		c.dbuf.pairBanks=c.sleepWells;
 		status=Display13DBUF::begin(io,c.dbuf,__builtin_popcount(callbackXE->adlnOutputWiring.selected())>=3 ? 7U : 0U,c.transcoders);
 		if(status==Display13DBUF::Status::Complete) {
 			if(acquired.status==Display13Power::Status::Complete)status=Display13DBUF::resumeEngine(io,c.dbuf);
@@ -13221,6 +13324,7 @@ bool XE::processTGLAccelerator(KernelPatcher &patcher, size_t index, mach_vm_add
 			}
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassRequested",recoveryRequested);
 			IORegistryEntry::getRegistryRoot()->setProperty("TGLRecoverySinglePassReady",recoveryRequested && recoveryOK);
+			tglInstallTimeoutFallback(patcher,index,address,size);
 			// These resource checks also precede probe/start. Include them in
 			// admission reporting so an installed patch set cannot hide an
 			// accelerator rejected before either native lifecycle callback.
@@ -15561,6 +15665,7 @@ bool XE::wrapTGLAcceleratorStart(IOService *that, IOService *provider) {
  tglHost.startingOwner=nullptr;
 	tglObserveAccelerator(that, 2, true, result, reinterpret_cast<uintptr_t>(provider));
 	tglRecordStartOrder(6,that,9,0,0,result);
+	if(result) tglArmTimeoutWatch();
 	SYSLOG("igfx", "TGL accelerator start returned %d", result);
 	if(result && callbackXE->adlnDetected && checkKernelArgument("-wex-adln-kernel-ctx"))adlnRunKernelContextTrial(that);
 	return result;
